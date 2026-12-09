@@ -64,6 +64,26 @@ def _account_source(acc) -> str:
     return "local"
 
 
+def _coerce_ts(value) -> float | None:
+    """把可能是字符串的时间戳归一化成 float；无法转换返回 None。
+
+    背景：`accounts.credits_expire_at` 在 v8 及更早声明为 TEXT，SQLite 的
+    类型亲和性会把写入的浮点时间戳存成文本，读回来是 `str`。而 Account 上
+    该字段的语义是「秒级时间戳（float）」，下游 `_days_to_expiry` 直接做
+    减法 —— 重启后从库恢复就变成 str，`/admin/overview` 等端点整片 500。
+
+    这里统一在入口转换，让内存中的表示只有 float / None 两种，数据库列的
+    历史类型不再影响运行期行为（v9 迁移会把列改成 REAL，本函数同时兜住
+    未迁移的旧库）。
+    """
+    if value is None or isinstance(value, (int, float)):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class Account:
     """池中的一个账号。"""
 
@@ -300,7 +320,8 @@ class AccountPool:
                 if a.uid == uid:
                     a.credits_remaining = remain
                     a.credits_total = total
-                    a.credits_expire_at = expire_at
+                    # 旧库该列是 TEXT，读回来是 str；统一归一化成 float。
+                    a.credits_expire_at = _coerce_ts(expire_at)
                     if packages is not None:
                         a.credit_packages = packages
                     return
@@ -681,9 +702,12 @@ class AccountPool:
 
     @staticmethod
     def _days_to_expiry(acc: Account, now: float) -> float:
-        if not acc.credits_expire_at:
+        # 双重保险：即使有路径绕过 set_credits 直接赋了字符串（旧库恢复、
+        # 反序列化、测试手工构造），这里也不会 crash。
+        exp = _coerce_ts(acc.credits_expire_at)
+        if not exp:
             return float("inf")
-        return (acc.credits_expire_at - now) / 86400.0
+        return (exp - now) / 86400.0
 
     @staticmethod
     def _weight(acc: Account, now: float, apply_idle: bool = True) -> float:

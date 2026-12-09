@@ -608,6 +608,49 @@ class TestPool(unittest.TestCase):
 
 
 class TestDB(unittest.TestCase):
+    def test_credits_expire_at_roundtrip_is_float(self):
+        """回归（#2）：credits_expire_at 存取一个来回后必须仍是 float。
+
+        历史 bug：该列声明为 TEXT，SQLite 类型亲和性把写入的浮点时间戳
+        存成文本，重启后从库恢复变成 str，`_days_to_expiry` 做减法抛
+        TypeError，导致 /admin/overview 等三个端点 500。
+        """
+        from workbuddy_one.db import Database
+        tmp = _TMP
+        tmp.mkdir(exist_ok=True)
+        db = Database(str(tmp / "expire_roundtrip.db"))
+        try:
+            db.upsert_account({"path": "/x"}, {"uid": "u1", "nick": "acc"})
+            db.set_account_state("u1", credits_expire_at=1798732799.0)
+
+            row = db.get_account("u1")
+            self.assertIsInstance(
+                row["credits_expire_at"], float,
+                f"应为 float，实际 {type(row['credits_expire_at'])}"
+            )
+            self.assertAlmostEqual(row["credits_expire_at"], 1798732799.0)
+
+            # 再走一遍真实的 pool 恢复路径，确认能算出天数而不炸
+            from workbuddy_one.pool import AccountPool
+            pool = AccountPool({})
+            pool.add_account("u1", None)
+            pool.set_credits("u1", row["credits_remaining"],
+                             row["credits_total"], row["credits_expire_at"])
+            acc = next(a for a in pool.accounts if a.uid == "u1")
+            self.assertIsInstance(acc.credits_expire_at, float)
+            self.assertGreater(AccountPool._days_to_expiry(acc, 1700000000.0), 0)
+        finally:
+            db._conn.close()
+
+    def test_coerce_ts_handles_legacy_strings(self):
+        """回归（#2）：`_coerce_ts` 必须吃掉旧库遗留的各种脏值。"""
+        from workbuddy_one.pool import _coerce_ts
+        self.assertEqual(_coerce_ts("1798732799.0"), 1798732799.0)
+        self.assertEqual(_coerce_ts(1798732799.0), 1798732799.0)
+        self.assertIsNone(_coerce_ts(None))
+        self.assertIsNone(_coerce_ts(""))
+        self.assertIsNone(_coerce_ts("abc"))
+
     def test_log_and_summary(self):
         from workbuddy_one.db import Database
         tmp = _TMP

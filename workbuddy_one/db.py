@@ -18,7 +18,7 @@ logger = logging.getLogger("workbuddy_one.db")
 
 # 当前数据库 schema 版本（用 SQLite PRAGMA user_version 持久化）。
 # 每次对表结构做不兼容/增量修改时 +1，并在 _migrate 里追加对应迁移步骤。
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 # 使用记录页「模型」筛选下拉的分组阈值：这么久之内用过的算「最近」，其余算「更早」。
 # 只影响下拉的展示分组，不影响筛选结果（两组并集 = 全部用过的模型）。
@@ -116,7 +116,7 @@ class Database:
                     priority INTEGER DEFAULT 0,
                     credits_remaining REAL,
                     credits_total REAL,
-                    credits_expire_at TEXT,
+                    credits_expire_at REAL,
                     last_used_at REAL,
                     last_checkin_date TEXT,    -- 最近一次签到日期 YYYY-MM-DD
                     failure_count INTEGER DEFAULT 0,
@@ -174,7 +174,7 @@ class Database:
             ("auth_json", "TEXT"), ("enabled", "INTEGER DEFAULT 1"),
             ("disabled_reason", "TEXT DEFAULT ''"),
             ("priority", "INTEGER DEFAULT 0"), ("credits_remaining", "REAL"),
-            ("credits_total", "REAL"), ("credits_expire_at", "TEXT"),
+            ("credits_total", "REAL"), ("credits_expire_at", "REAL"),
             ("last_used_at", "REAL"), ("last_checkin_date", "TEXT"),
             # 上游签到状态（唯一权威口径）。NULL = 尚未同步过，界面回落本地记账。
             ("checkin_today", "INTEGER"), ("checkin_active", "INTEGER"),
@@ -296,6 +296,100 @@ class Database:
         不截断或重写任何输入、输出、思考链。
         """
 
+    def _migration_v9(self):
+        """v9：`accounts.credits_expire_at` 由 TEXT 改为 REAL。
+
+        背景（#2）：该列从 v1 起就声明为 TEXT，但 `pool.Account` 的语义是
+        「秒级 float 时间戳」。SQLite 的类型亲和性会把写入的浮点数转成文本
+        存储，于是：
+
+            运行期  scheduler 从上游查到 → 直接赋值给 Account → float ✅
+            重启后  app.py 从库恢复   → 读回 str          → 崩   ❌
+
+        `_days_to_expiry` 拿它做减法即 `TypeError: unsupported operand
+        type(s) for -: 'str' and 'float'`，导致 `/admin/overview`、
+        `/admin/accounts`、`/admin/models` 三个端点全部 500。
+
+        SQLite 不支持 ALTER COLUMN，只能重建表。`accounts` 表体量极小
+        （每行一条 auth 记录，不含大文本），重建代价可忽略；表上唯一的索引
+        `sqlite_autoindex_accounts_1` 由 UNIQUE 约束自动重建，无需手工处理
+        （本项目无跨表外键引用 accounts）。
+
+        脏值处理：NULL / 空串 / 空白 / 非数值一律转 NULL，语义等同「无到期
+        时间」——`_days_to_expiry` 对 NULL 返回 inf，行为与升级前一致。
+
+        幂等：先查列类型，已是 REAL 直接返回。
+
+        兼容极老库：v1 的 accounts 表只有 `uid`/`nickname` 两列，连 `id`
+        主键都没有（列是后续迁移逐级补出来的）。因此 INSERT 的目标列不能
+        写死，取「新表列 ∩ 旧表实际存在的列」；缺失的列由新表的默认值/自增
+        主键补齐。
+        """
+        for row in self._conn.execute("PRAGMA table_info(accounts)").fetchall():
+            if row[1] == "credits_expire_at" and str(row[2]).upper() == "REAL":
+                return
+
+        # 极老库可能缺列：先在旧表上补齐，保证数据都在（_add_column 幂等）。
+        for col, ddl in self._FULL_COLUMNS["accounts"]:
+            if ddl.startswith("INTEGER PRIMARY KEY"):
+                continue
+            self._add_column("accounts", col, ddl)
+
+        self._conn.executescript(
+            """
+            CREATE TABLE accounts__v9 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uid TEXT UNIQUE,
+                nickname TEXT,
+                enterprise_id TEXT,
+                domain TEXT,
+                auth_json TEXT,
+                enabled INTEGER DEFAULT 1,
+                disabled_reason TEXT DEFAULT '',
+                priority INTEGER DEFAULT 0,
+                credits_remaining REAL,
+                credits_total REAL,
+                credits_expire_at REAL,
+                last_used_at REAL,
+                last_checkin_date TEXT,
+                checkin_today INTEGER,
+                checkin_active INTEGER,
+                checkin_synced_at REAL,
+                auto_disabled_reason TEXT DEFAULT '',
+                failure_count INTEGER DEFAULT 0,
+                cooldown_until REAL DEFAULT 0,
+                created_at REAL,
+                updated_at REAL
+            );
+            """
+        )
+
+        # 只搬两边都有的列；credits_expire_at 用 CASE 转换后单独拼。
+        old_cols = set(self._table_columns("accounts"))
+        new_cols = [c for c, _ in self._FULL_COLUMNS["accounts"]]
+        shared = [c for c in new_cols if c in old_cols and c != "credits_expire_at"]
+
+        target_cols = ", ".join(shared + ["credits_expire_at"])
+        select_cols = ", ".join(
+            shared
+            + [
+                "CASE"
+                " WHEN credits_expire_at IS NULL THEN NULL"
+                " WHEN TRIM(CAST(credits_expire_at AS TEXT)) = '' THEN NULL"
+                " WHEN CAST(credits_expire_at AS REAL) IS NULL THEN NULL"
+                " ELSE CAST(credits_expire_at AS REAL) END"
+            ]
+        )
+        self._conn.execute(
+            f"INSERT INTO accounts__v9 ({target_cols}) SELECT {select_cols} FROM accounts"
+        )
+        self._conn.executescript(
+            """
+            DROP TABLE accounts;
+            ALTER TABLE accounts__v9 RENAME TO accounts;
+            """
+        )
+
     # 迁移注册表：每个条目 = (目标版本号, 迁移函数)。按版本号升序。
     # 后续新增结构 → 在此追加新条目，并在 SCHEMA_VERSION 处 +1。
     _MIGRATIONS = [
@@ -307,6 +401,7 @@ class Database:
         (6, _migration_v6),
         (7, _migration_v7),
         (8, _migration_v8),
+        (9, _migration_v9),
     ]
 
     def _user_version(self) -> int:
